@@ -252,3 +252,38 @@ def test_bringing_back_a_cell_that_was_leaving_is_blocked():
     base = {"pv-example-a": cell("a", **PURGE), "pv-example-b": cell("b", decommission=True)}
     head = {**base, "pv-example-b": cell("b")}
     assert purges(base, head) == ["pv-example-a"]
+
+
+# ── a custom hostname is one map entry: one environment at a time ───────
+
+HOST = "intramax.example.com"
+
+
+def test_a_new_environment_takes_a_hostname_another_one_already_has():
+    base = {"pv-example-a": cell("a", customHostname=HOST), "pv-example-b": cell("b")}
+    head = {**base, "pv-example-b": cell("b", customHostname=HOST)}
+    assert kinds(base, head) == [("custom_host_taken", "pv-example-b")]
+
+
+def test_moving_the_hostname_in_one_pr_is_blocked():
+    base = {"pv-example-a": cell("a", customHostname=HOST), "pv-example-b": cell("b")}
+    head = {"pv-example-a": cell("a"), "pv-example-b": cell("b", customHostname=HOST)}
+    assert kinds(base, head) == [("custom_host_taken", "pv-example-b")]
+
+
+def test_the_hostname_is_compared_without_case():
+    base = {"pv-example-a": cell("a", customHostname=HOST.upper())}
+    head = {**base, "pv-example-b": cell("b", customHostname=HOST)}
+    assert kinds(base, head) == [("custom_host_taken", "pv-example-b")]
+
+
+def test_a_hostname_on_one_environment_only_passes():
+    base = {"pv-example-a": cell("a")}
+    head = {**base, "pv-example-b": cell("b", customHostname=HOST)}
+    assert kinds(base, head) == []
+
+
+def test_an_unrelated_change_on_the_environment_that_has_it_passes():
+    base = {"pv-example-a": cell("a", customHostname=HOST)}
+    head = {"pv-example-a": cell("a", customHostname=HOST, version="2603.4.11")}
+    assert kinds(base, head) == []

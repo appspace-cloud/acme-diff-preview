@@ -540,6 +540,9 @@ GATES = {
                                 None, "blocked", "Turn the record off on this cell first"),
     "vm_shared": ("Two environments manage the same KCC VM", None, "blocked",
                   "Give the new cell its own VM names"),
+    "custom_host_taken": ("Another environment already sets this custom hostname", None,
+                          "blocked", "Remove the hostname from the other environment first, "
+                          "in its own PR, and wait for the prune"),
     # COPS-3099: the purge revokes the licence the other cell also holds.
     "purge_shared_name": ("The purge revokes a licence a live environment also holds", None,
                           "blocked", "Retire it without the purge, or remove the other cell first"),
