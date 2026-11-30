@@ -8282,7 +8282,7 @@ def _ashn_lines(gates, notes=()) -> list:
 
 
 _SUFFIX_KINDS = ("dns_two_owners", "dns_new_sibling", "dns_decommission_shared", "vm_shared",
-                 "purge_shared_name")
+                 "purge_shared_name", "custom_host_taken")
 
 
 def _suffix_keys(flat) -> dict:

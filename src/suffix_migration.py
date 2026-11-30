@@ -115,6 +115,11 @@ def record_owner(flat):
     return zone, f"{host}.{domain}"
 
 
+def _host(flat):
+    """The custom hostname the env sets, lower case, or None."""
+    return str(_get(flat, "customHostname") or "").strip().lower() or None
+
+
 def kcc_vms(flat) -> set:
     """(GCP project, VM name) of every KCC Linux VM the env renders."""
     if _get(flat, "cloudShortName") != "gcp":
@@ -218,4 +223,20 @@ def findings(base: dict, head: dict) -> list:
                     "machine, and decommissioning either deletes it. Give the new cell its own "
                     "VM names, or release the VM from the old cell first (the role "
                     "`enabled: false`, abandon), then adopt it here.")))
+    # A custom hostname is one map entry per pod, so one environment at a time.
+    # Moving it in one PR counts: the old entry is still there until it is pruned.
+    for env in sorted(changed & set(head)):
+        host = _host(head[env])
+        if not host or host == _host(base.get(env)):
+            continue
+        rivals = {e for e in set(base) | set(head)
+                  if e != env and host in (_host(base.get(e)), _host(head.get(e)))}
+        if rivals:
+            where = "on main" if rivals & {e for e in base if _host(base[e]) == host} else "in this PR"
+            out.append(_gate("custom_host_taken", env, host, rivals, (
+                f"`{env}` sets the custom hostname `{host}` while {_names(rivals)} also "
+                f"sets it {where}. One name is one entry on the certificate map, so the "
+                "second environment fails at its sync. Remove the name from the other "
+                "environment in its own PR, wait until Argo CD has pruned its objects, "
+                "then set it here.")))
     return out

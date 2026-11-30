@@ -583,6 +583,13 @@ The gates follow from that:
   live cell answers on.
 - `vm_shared`: two cells render a KCC VM with the same project and name. Both
   manage one machine, and decommissioning either deletes it.
+- `custom_host_taken`: a cell sets `appspace.customHostname` while another cell
+  of the customer sets the same name (compared without case), on `main` or in
+  the PR. The load-balancer chart names the Google objects after the hostname,
+  and the certificate map keeps one entry per hostname. The second cell fails
+  at its sync. A move takes three PRs: remove the name from the old cell, wait
+  until Argo CD has pruned its objects, then set it on the new cell. Siblings
+  are found as for the other gates, so a cell of another customer is not found.
 - `purge_shared_name` (COPS-3099): a cell is armed with `decommission` and
   `decommissionPurgeData` while another cell that is not leaving answers on the
   same public name. On a chart with the licence revoke, the purge revokes the
