@@ -63,7 +63,7 @@ KEYS = tuple("appspace." + k for k in (
     "environmentType", "cloudShortName", "deploymentType", "customerName",
     "customerSubdomain", "infra.az.loadBalancers.nginxFrontend.subdomainType", FLAG,
     "cloudServices.cloudSfwAddress", "cloudServices.cloudApicSfwAddress", "decommission",
-    "decommissionPurgeData", "infra.gcp.project", "prefix", "suffix"))
+    "decommissionPurgeData", "infra.gcp.project", "prefix", "suffix", "customHostname"))
 
 
 def _get(flat, key):
