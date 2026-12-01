@@ -213,3 +213,17 @@ def test_the_purge_panel_names_the_licence():
     lines = m._suffix_migration_lines([gate])
     assert lines[0].startswith("## ⛔") and "LICENCE" in lines[0]
     assert "- the text" in lines
+
+
+HOST = "  customHostname: www.example.com\n"
+
+
+def test_a_new_cell_takes_the_custom_hostname_of_a_live_cell(monkeypatch):
+    live = {OLD: _doc("a", HOST), OTHER: _doc("a", name="other")}
+    assert _detect(monkeypatch, [NEW], {**live, NEW: _doc("b", HOST)}, live) == (
+        [("custom_host_taken", "pv-example-b")], [])
+
+
+def test_a_new_cell_with_no_custom_hostname_is_clean(monkeypatch):
+    live = {OLD: _doc("a", HOST), OTHER: _doc("a", name="other")}
+    assert _detect(monkeypatch, [NEW], {**live, NEW: _doc("b")}, live) == ([], [])

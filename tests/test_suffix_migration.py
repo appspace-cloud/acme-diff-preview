@@ -287,3 +287,7 @@ def test_an_unrelated_change_on_the_environment_that_has_it_passes():
     base = {"pv-example-a": cell("a", customHostname=HOST)}
     head = {"pv-example-a": cell("a", customHostname=HOST, version="2603.4.11")}
     assert kinds(base, head) == []
+
+
+def test_the_custom_hostname_is_a_key_the_check_reads():
+    assert "appspace.customHostname" in sm.KEYS
