@@ -9,7 +9,7 @@
 pytest==9.1.1
 pytest-cov==7.1.0
 coverage==7.16.2
-PyYAML==6.0.3
+PyYAML==6.0.4
 cydifflib==1.2.0
 zstandard==0.25.0
 # Property-based tests (tests/test_property_based.py) run in CI's `test` job.
