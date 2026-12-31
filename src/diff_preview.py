@@ -2034,12 +2034,22 @@ def _jfrog_hard_refresh(chart_name: str, chart_version: str) -> None:
     # a single chart:version event, a different knob than the dispatch pool.
     REFRESH_WORKERS = _env_int("JFROG_REFRESH_FANOUT", 8)
 
+    def _run_hard_refresh(app_name: str):
+        env, used_token = _argocd_env_for_call()
+        r = subprocess.run(
+            [ARGOCD_BIN, "app", "get", app_name, "--hard-refresh"] + _auth_flags(),
+            capture_output=True, text=True, timeout=60,
+            env=env)
+        return r, used_token
+
     def _do_refresh(app_name: str):
         try:
-            r = subprocess.run(
-                [ARGOCD_BIN, "app", "get", app_name, "--hard-refresh"] + _auth_flags(),
-                capture_output=True, text=True, timeout=60,
-                env=_argocd_subprocess_env())
+            r, used_token = _run_hard_refresh(app_name)
+            # COPS-3306: one reactive retry when the session JWT expired.
+            # Permission errors (403) are not expiry and are never retried.
+            if r.returncode != 0 and _argocd_error_is_expired_token(r.stderr):
+                if _renew_argocd_token_after_expiry(used_token):
+                    r, _ = _run_hard_refresh(app_name)
             if r.returncode == 0:
                 logsink.log(f"  hard-refresh OK: {app_name}")
                 return True
@@ -2549,6 +2559,20 @@ def discover_path_app_map():
         # (comparing cache to itself) was removed — it could never detect new apps
         # added under existing paths between refreshes. Rely purely on TTL.
         return _path_map_cache
+    try:
+        return _discover_path_app_map_with_lock()
+    except _ArgocdExpiredTokenError as e:
+        # COPS-3306: one reactive retry. The path-map lock is released by
+        # now, so the renewal never holds it while taking the token lock.
+        if not _renew_argocd_token_after_expiry(e.used_token):
+            raise RuntimeError(str(e)) from None
+    try:
+        return _discover_path_app_map_with_lock()
+    except _ArgocdExpiredTokenError as e:
+        raise RuntimeError(str(e)) from None
+
+
+def _discover_path_app_map_with_lock():
     with _path_map_lock:
         # Re-check under the lock: a caller that queued behind a rebuild must
         # use its result rather than start a second 47 MB listing.
@@ -2563,12 +2587,16 @@ def _discover_path_app_map_locked():
            _app_chart_map, _app_chart_revision_map, _app_chart_registry_map, \
            _app_value_files_map, _app_namespace_map, _app_repo_map, _repo_path_maps, \
            _app_project_map
+    env, used_token = _argocd_env_for_call()
     r = subprocess.run(
         [ARGOCD_BIN, "app", "list", "-o", "json"] + _auth_flags(),
         capture_output=True, text=True, timeout=90,
-        env=_argocd_subprocess_env())
+        env=env)
     if r.returncode != 0:
-        raise RuntimeError(f"argocd app list failed: {r.stderr[:200]}")
+        msg = f"argocd app list failed: {r.stderr[:200]}"
+        if _argocd_error_is_expired_token(r.stderr):
+            raise _ArgocdExpiredTokenError(msg, used_token)
+        raise RuntimeError(msg)
     try:
         raw = json.loads(r.stdout)
         # `argocd app list -o json` returns a bare array normally, but may
@@ -2709,6 +2737,19 @@ def get_affected_apps(changed_files, path_map):
 # pass it via --auth-token in every argocd CLI call. The token does not appear
 # in the process argv because it is stored in module memory, not in a shell
 # environment variable that could be inherited by unrelated processes.
+class _ArgocdExpiredTokenError(RuntimeError):
+    """argocd CLI failed because the session JWT expired (COPS-3306).
+
+    Carries the token the failed call used so the retry can tell whether
+    another thread already renewed it. Subclasses RuntimeError so existing
+    callers that catch RuntimeError keep working if it ever escapes.
+    """
+
+    def __init__(self, message: str, used_token: str):
+        super().__init__(message)
+        self.used_token = used_token
+
+
 _argocd_token: str = ""
 _argocd_token_ts: float = 0.0   # monotonic time of last successful token fetch
 # Proactively refresh the JWT every ARGOCD_TOKEN_TTL seconds so it never expires
@@ -2837,6 +2878,158 @@ def argocd_login():
     _path_map_app_count = 0
     _ready = True
     logsink.log(f"ArgoCD auth: JWT obtained for {ARGOCD_USER} (no password on CLI)")
+
+
+# COPS-3306: the standby replica never runs main_iteration(), so it never ran
+# the leader's proactive JWT refresh, yet it serves JFrog webhooks locally
+# (_jfrog_hard_refresh -> discover_path_app_map and the hard-refresh CLI
+# calls). Once its startup token expired, every such webhook failed with
+# "token is expired". The lock serialises every refresh decision so
+# concurrent webhook threads and a leadership handoff cause one login, not
+# one per thread.
+#
+# Lock order: _argocd_token_lock is never held while acquiring
+# _path_map_lock, and it is only ever taken to decide and perform a login.
+# Reading the token (_argocd_token_snapshot) takes no lock at all, so code
+# running under _path_map_lock (the path-map rebuild) never waits on a
+# login in progress and the two locks cannot deadlock.
+_argocd_token_lock = threading.Lock()
+# Cooldown after a failed reactive re-login, so a fan-out of hard-refresh
+# workers (or a burst of webhooks) that all see the expired token does not
+# log in once per worker and reach LOGIN_FAIL_THRESHOLD.
+ARGOCD_TOKEN_REACTIVE_BACKOFF = _env_int("ARGOCD_TOKEN_REACTIVE_BACKOFF", 30)
+_argocd_token_reactive_retry_at: float = 0.0
+# Standby-only backoff after a failed proactive refresh, so a 5s standby
+# loop does not retry login every pass and drive _consecutive_login_fails
+# to LOGIN_FAIL_THRESHOLD (which clears readiness).
+ARGOCD_TOKEN_REFRESH_BACKOFF = _env_int("ARGOCD_TOKEN_REFRESH_BACKOFF", 60)
+_argocd_token_refresh_retry_at: float = 0.0
+
+
+def _argocd_token_snapshot() -> str:
+    """The token a CLI call is about to use.
+
+    Lock-free on purpose: reading a str reference is atomic, and this runs
+    under _path_map_lock, which must never wait for a login holding
+    _argocd_token_lock.
+    """
+    return _argocd_token
+
+
+def _argocd_env_for_call():
+    """(env, token) for one argocd CLI call, with env carrying that token."""
+    token = _argocd_token_snapshot()
+    env = _argocd_subprocess_env()
+    if not token:
+        # A login may have completed between the snapshot and the env copy.
+        token = _argocd_token_snapshot()
+    if token:
+        env["ARGOCD_AUTH_TOKEN"] = token
+    else:
+        env.pop("ARGOCD_AUTH_TOKEN", None)
+    return env, token
+
+
+def _argocd_token_is_stale() -> bool:
+    return bool(_argocd_token) and \
+        (time.monotonic() - _argocd_token_ts) > ARGOCD_TOKEN_TTL
+
+
+def _refresh_argocd_token_if_due(standby: bool = False) -> bool:
+    """Proactively re-login when the JWT is older than ARGOCD_TOKEN_TTL.
+
+    Shared by the leader (main_iteration) and the standby main loop. Never
+    raises: a failed refresh keeps the existing token. On the standby a
+    failure also starts a backoff window during which no new attempt is
+    made. Returns True only when this call obtained a new token.
+    """
+    global _argocd_token_refresh_retry_at, _argocd_token_reactive_retry_at
+    if not _argocd_token_is_stale():
+        return False
+    if standby and time.monotonic() < _argocd_token_refresh_retry_at:
+        return False
+    with _argocd_token_lock:
+        # Re-check under the lock: a thread that queued behind another
+        # refresh must reuse its result instead of logging in again.
+        if not _argocd_token_is_stale():
+            return False
+        if standby and time.monotonic() < _argocd_token_refresh_retry_at:
+            return False
+        try:
+            argocd_login()
+        except Exception as e:
+            now = time.monotonic()
+            if standby:
+                _argocd_token_refresh_retry_at = \
+                    now + ARGOCD_TOKEN_REFRESH_BACKOFF
+            # Share the failure with the reactive path so a webhook arriving
+            # right after a failed proactive refresh does not log in again.
+            _argocd_token_reactive_retry_at = max(
+                _argocd_token_reactive_retry_at,
+                now + ARGOCD_TOKEN_REACTIVE_BACKOFF)
+            logsink.log(f"Proactive JWT refresh failed: {e}, "
+                        f"continuing with existing token"
+                        + (f" (standby retry in {ARGOCD_TOKEN_REFRESH_BACKOFF}s)"
+                           if standby else ""),
+                        "WARNING")
+            return False
+        _argocd_token_refresh_retry_at = 0.0
+        _argocd_token_reactive_retry_at = 0.0
+    logsink.log(f"ArgoCD JWT proactively refreshed (TTL={ARGOCD_TOKEN_TTL}s)"
+                + (" on standby" if standby else ""))
+    return True
+
+
+def _argocd_error_is_expired_token(err) -> bool:
+    """True only for an expired or unauthenticated ArgoCD session.
+
+    Permission errors (403, PermissionDenied, forbidden) are never treated
+    as expiry, even if the text also mentions authentication, so an RBAC
+    denial is never answered with a re-login and a retry.
+    """
+    text = str(err or "").lower()
+    if any(marker in text for marker in (
+            "permissiondenied", "permission denied", "forbidden", "code = 403",
+            "http 403", "status 403")):
+        return False
+    return "token is expired" in text or "unauthenticated" in text
+
+
+def _renew_argocd_token_after_expiry(used_token: str) -> bool:
+    """Reactive renewal after a call failed with an expired token.
+
+    If another thread already replaced the token that failed, reuse it
+    without logging in again. Otherwise log in once. Returns True when a
+    usable (different or new) token is available for one retry.
+    """
+    global _argocd_token_reactive_retry_at, _argocd_token_refresh_retry_at
+    with _argocd_token_lock:
+        if _argocd_token and _argocd_token != used_token:
+            return True
+        now = time.monotonic()
+        if now < _argocd_token_reactive_retry_at:
+            return False
+        if _argocd_token and _argocd_token == used_token and \
+                (now - _argocd_token_ts) < ARGOCD_TOKEN_REACTIVE_BACKOFF:
+            # The token that failed was issued seconds ago, so a new login
+            # would not change the outcome. Do not log in again per worker.
+            return False
+        try:
+            argocd_login()
+        except Exception as e:
+            now = time.monotonic()
+            _argocd_token_reactive_retry_at = \
+                now + ARGOCD_TOKEN_REACTIVE_BACKOFF
+            _argocd_token_refresh_retry_at = max(
+                _argocd_token_refresh_retry_at,
+                now + ARGOCD_TOKEN_REFRESH_BACKOFF)
+            logsink.log(f"ArgoCD re-login after expired token failed: {e}, "
+                        f"next attempt in {ARGOCD_TOKEN_REACTIVE_BACKOFF}s",
+                        "WARNING")
+            return False
+        _argocd_token_reactive_retry_at = 0.0
+    logsink.log("ArgoCD JWT renewed after expired-token error")
+    return True
 
 # Resource patterns filtered from ALL diff output and AI analysis.
 # micro-versions-info is an auto-generated ConfigMap that always changes
@@ -15679,13 +15872,7 @@ def main_iteration():
     # Proactively refresh the ArgoCD JWT before it expires so a busy iteration
     # never hits a mid-run 401. ARGOCD_TOKEN_TTL default=12h (well under the
     # 24h ArgoCD default); refresh is cheap (~100ms REST call).
-    if _argocd_token and (time.monotonic() - _argocd_token_ts) > ARGOCD_TOKEN_TTL:
-        try:
-            argocd_login()
-            logsink.log(f"ArgoCD JWT proactively refreshed (TTL={ARGOCD_TOKEN_TTL}s)")
-        except Exception as e:
-            logsink.log(f"Proactive JWT refresh failed: {e} — continuing with existing token",
-                        "WARNING")
+    _refresh_argocd_token_if_due()
 
     try:
         path_map = discover_path_app_map()
@@ -15946,10 +16133,15 @@ def main():
             except Exception as e:
                 logsink.log(f"Unhandled error in main loop: {e}", "ERROR")
                 # Do NOT bump _last_ok here — /healthz must reflect real staleness.
-        elif not _standby_logged:
-            logsink.log("[leader] standby: another replica owns the poll loop; "
-                        "serving HTTP only")
-            _standby_logged = True
+        else:
+            if not _standby_logged:
+                logsink.log("[leader] standby: another replica owns the poll loop; "
+                            "serving HTTP only")
+                _standby_logged = True
+            # COPS-3306: the standby serves JFrog webhooks locally, so it must
+            # keep its own ArgoCD JWT fresh. Cheap when not due (two reads);
+            # failures back off instead of retrying every 5s pass.
+            _refresh_argocd_token_if_due(standby=True)
         if not _shutdown:
             # Webhook wakes the loop instantly (<1s). The 60s timeout is
             # just a safety net in case webhook delivery is ever unavailable.
